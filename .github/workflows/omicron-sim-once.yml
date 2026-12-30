@@ -1,0 +1,106 @@
+name: Omicron simulator one-off
+on:
+  push:
+    branches: [ci/omicron-sim-once-20261230]
+    paths: [.github/workflows/omicron-sim-once.yml]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'cyb3ralbert/packer-plugin-oxide'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: provider
+    env:
+      COMPOSE_PROJECT_NAME: oxide-smoke-${{ github.run_id }}
+      TEST_ACC_OMICRON_BRANCH: 8e361f6be9176cd49da1f8c3dcf7ad6fba74966c
+      TEST_ACC_DOCKER_TAG: 8e361f6be9176cd49da1f8c3dcf7ad6fba74966c
+      SIM_IMAGE: ghcr.io/oxidecomputer/terraform-provider-oxide/acctest-omicron-dev@sha256:7afef2b459605e0d0e9999196099d737c6680c1c986afff9a5527d739a8642c2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: oxidecomputer/terraform-provider-oxide
+          ref: 91aa9c89a7512b288b9c4e083ca915b5590a1c69
+          path: provider
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: provider/go.mod
+          cache: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Verify x64 and prepare the pinned image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(uname -sm)" = "Linux x86_64"
+          test "$(git rev-parse HEAD)" = 91aa9c89a7512b288b9c4e083ca915b5590a1c69
+          printf 'Runner: %s\n' "$(uname -sm)"
+          df -h .
+          docker compose version
+          test "$(./acctest/omicron-version.sh)" = "$TEST_ACC_OMICRON_BRANCH"
+          if ! command -v qemu-img >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends qemu-utils
+          fi
+          docker pull --platform linux/amd64 "$SIM_IMAGE"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$SIM_IMAGE")" = linux/amd64
+          # The upstream recipe normally builds on a pull failure. Restrict it to the exact local image.
+          cat > acctest/ensure-image.sh <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          test "$1" = "$TEST_ACC_OMICRON_BRANCH"
+          docker tag "$SIM_IMAGE" "acctest-omicron-dev:$1"
+          SH
+          sed -i -e 's/"12220:12220"/"127.0.0.1:12220:12220"/' -e 's/"8080:8080"/"127.0.0.1:8080:8080"/' acctest/docker-compose.yaml
+          test "$(grep -c '127.0.0.1:' acctest/docker-compose.yaml)" -eq 2
+          docker compose --project-directory acctest -f acctest/docker-compose.yaml config --quiet
+      - name: Run upstream make testacc-sim
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          make -j1 testacc-sim
+          curl -fsS --max-time 10 http://localhost:12220/ >/dev/null
+          echo 'PASS make testacc-sim and Nexus health'
+      - name: Read alpine-project in tf-acc-test
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          token = Path("acctest/oxide-token").read_text().strip()
+          assert token
+          def get(path):
+              req = Request("http://localhost:12220/v1/" + path,
+                            headers={"Authorization": "Bearer " + token})
+              with urlopen(req, timeout=15) as response:
+                  return json.load(response)
+          project = get("projects/tf-acc-test")
+          assert project["name"] == "tf-acc-test" and project["id"]
+          try:
+              image = get("images/alpine-project?project=tf-acc-test")
+          except HTTPError as exc:
+              if exc.code != 404:
+                  raise
+              silo_image = get("images/alpine-project")
+              assert silo_image["name"] == "alpine-project" and silo_image["id"]
+              print(f"Project-scoped lookup HTTP 404; upstream fixture promoted the image to silo scope. Silo image ID: {silo_image['id']}")
+              raise SystemExit(1)
+          assert image["name"] == "alpine-project" and image["id"]
+          print(f"PASS image lookup: project_id={project['id']} image_id={image['id']} image_project_id={image.get('project_id')}")
+          PY
+      - name: Remove disposable stack and token
+        if: always()
+        working-directory: .
+        run: |
+          if [[ -d provider/acctest ]]; then
+            rm -f provider/acctest/oxide-token
+            docker compose --project-directory provider/acctest -f provider/acctest/docker-compose.yaml down --volumes --remove-orphans
+          fi
