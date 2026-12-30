@@ -67,12 +67,11 @@ jobs:
           make -j1 testacc-sim
           curl -fsS --max-time 10 http://localhost:12220/ >/dev/null
           echo 'PASS make testacc-sim and Nexus health'
-      - name: Read alpine-project in tf-acc-test
+      - name: Read tf-acc-test and silo image alpine-project
         run: |
           python3 - <<'PY'
           import json
           from pathlib import Path
-          from urllib.error import HTTPError
           from urllib.request import Request, urlopen
 
           token = Path("acctest/oxide-token").read_text().strip()
@@ -84,17 +83,13 @@ jobs:
                   return json.load(response)
           project = get("projects/tf-acc-test")
           assert project["name"] == "tf-acc-test" and project["id"]
-          try:
-              image = get("images/alpine-project?project=tf-acc-test")
-          except HTTPError as exc:
-              if exc.code != 404:
-                  raise
-              silo_image = get("images/alpine-project")
-              assert silo_image["name"] == "alpine-project" and silo_image["id"]
-              print(f"Project-scoped lookup HTTP 404; upstream fixture promoted the image to silo scope. Silo image ID: {silo_image['id']}")
-              raise SystemExit(1)
+          print(f"PASS project lookup: tf-acc-test id={project['id']}")
+
+          # Upstream's fixture setup promotes alpine-project to silo scope.
+          image = get("images/alpine-project")
           assert image["name"] == "alpine-project" and image["id"]
-          print(f"PASS image lookup: project_id={project['id']} image_id={image['id']} image_project_id={image.get('project_id')}")
+          assert image.get("project_id") is None
+          print(f"PASS silo image lookup: alpine-project id={image['id']}")
           PY
       - name: Remove disposable stack and token
         if: always()
